@@ -5,6 +5,8 @@ Git tags and GitHub Releases are named `linux-vX.Y.Z` so they never clash with t
 While the major version is 0, the minor and patch numbers may change behaviour between releases.
 
 ## [Unreleased]
+### Fixed
+- **Company sign-in ended with "Sign-in did not finish ... Error parsing parameter 'cli-input-json': Invalid JSON received" on AWS CLI 2.36.** After the browser step, SSMConnect passes the sign-in token to the AWS CLI on standard input, and that CLI release does not accept a pipe there. The token now goes through an in-memory file instead; it still never appears in the process list or on disk.
 
 ## [2.0.9] - 2026-10-26
 ### Fixed

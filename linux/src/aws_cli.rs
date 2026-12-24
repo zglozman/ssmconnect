@@ -97,22 +97,35 @@ pub fn run(args: &[&str], profile: &str, region: &str, timeout_s: u64) -> CliRes
     run_with_input(args, profile, region, timeout_s, None)
 }
 
-/// Supplies sensitive CLI JSON through a pipe rather than visible process arguments.
+/// An anonymous in-memory file holding `text`, positioned at its start, to be the CLI's standard input.
+fn private_input(text: &str) -> std::io::Result<std::fs::File> {
+    use std::io::Seek;
+    use std::os::fd::FromRawFd;
+    let fd = unsafe { libc::memfd_create(c"ssmconnect-input".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 { return Err(std::io::Error::last_os_error()); }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    file.write_all(text.as_bytes())?;
+    file.rewind()?;
+    Ok(file)
+}
+
+/// Supplies sensitive CLI JSON on standard input rather than in visible process arguments.
 pub fn run_with_input(args: &[&str], profile: &str, region: &str, timeout_s: u64, input: Option<String>) -> CliResult {
     let cmdline = match build_args(args, profile, region) { Ok(c) => c, Err(e) => return CliResult { exit_code: -1, output: String::new(), error: e } };
+    // Private input is handed over as an in-memory file, not a pipe: AWS CLI 2.36.39 rejects `file:///dev/stdin` when
+    // stdin is a pipe ("Invalid JSON received") but accepts a regular or in-memory file there. A memory file can be
+    // opened and read again from its start, never has a name on disk, and cannot block the CLI or this process.
+    let stdin = match input.as_deref().map(private_input) {
+        None => Stdio::null(),
+        Some(Ok(file)) => Stdio::from(file),
+        Some(Err(_)) => return CliResult { exit_code: -1, output: String::new(), error: "Could not supply private input to the AWS CLI.".into() },
+    };
     let mut cmd = Command::new(&cmdline[0]);
-    cmd.args(&cmdline[1..]).stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(&cmdline[1..]).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.process_group(0);
     let session = args.iter().position(|a| *a == "--sso-session").and_then(|i| args.get(i + 1)).copied();
     apply_env_for(&mut cmd, profile, session);
     let mut child = match cmd.spawn() { Ok(c) => c, Err(e) => return CliResult { exit_code: -1, output: String::new(), error: e.to_string() } };
-    // The writer runs beside output readers so neither a full pipe nor a slow CLI can bypass the timeout.
-    let writer = input.map(|text| {
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let (send, receive) = std::sync::mpsc::channel();
-        std::thread::spawn(move || { let ok = stdin.write_all(text.as_bytes()).is_ok(); drop(stdin); let _ = send.send(ok); });
-        receive
-    });
     let t_out = read_pipe(child.stdout.take().unwrap());
     let t_err = read_pipe(child.stderr.take().unwrap());
     let start = Instant::now();
@@ -128,17 +141,12 @@ pub fn run_with_input(args: &[&str], profile: &str, region: &str, timeout_s: u64
     let remaining = || Duration::from_secs(timeout_s).saturating_sub(start.elapsed());
     let output = t_out.recv_timeout(remaining());
     let errors = t_err.recv_timeout(remaining());
-    let written = writer.map(|w| w.recv_timeout(remaining()));
-    if output.is_err() || errors.is_err() || matches!(written, Some(Err(_))) {
+    if output.is_err() || errors.is_err() {
         stop_child(&mut child);
         return CliResult { exit_code: -1, output: String::new(), error: "Timed out waiting for the AWS CLI.".into() };
     }
     let out = String::from_utf8_lossy(&output.unwrap()).trim().to_string();
     let err = String::from_utf8_lossy(&errors.unwrap()).trim().to_string();
-    let input_failed = matches!(written, Some(Ok(false)));
-    if status.is_some_and(|s| s.success()) && input_failed {
-        return CliResult { exit_code: -1, output: String::new(), error: "Could not supply private input to the AWS CLI.".into() };
-    }
     match status {
         Some(s) => CliResult { exit_code: s.code().unwrap_or(-1), output: out, error: err },
         None => CliResult { exit_code: -1, output: out, error: "Timed out waiting for the AWS CLI.".into() },

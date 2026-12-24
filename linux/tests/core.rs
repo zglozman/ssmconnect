@@ -146,6 +146,10 @@ else:
     let token = "synthetic-token-\"\\value";
     assert_eq!(ssmconnect::sso::list_accounts(token, "us-east-1").unwrap()[0].name, "Normal Account");
     assert_eq!(ssmconnect::sso::list_roles(token, "us-east-1", "111111111111").unwrap(), ["Admin", "ReadOnly"]);
+    // AWS CLI 2.36.39 rejects piped input for file:///dev/stdin; the private input must read the same when opened again
+    h.tool("aws", "#!/bin/sh\nfirst=$(cat /dev/stdin)\nsecond=$(cat /dev/stdin)\n[ -n \"$first\" ] && [ \"$first\" = \"$second\" ] && printf '%s' \"$second\"\n");
+    let r = ssmconnect::aws_cli::run_with_input(&["sso", "list-accounts"], "", "", 5, Some("{\"k\":1}".into()));
+    assert!(r.ok() && r.output == "{\"k\":1}", "private input must survive being opened twice: {r:?}");
     h.tool("aws", "#!/bin/sh\nsleep 5\n");
     let start = std::time::Instant::now();
     let r = ssmconnect::aws_cli::run_with_input(&["sso", "list-accounts"], "", "", 1, Some("x".repeat(1_000_000)));
